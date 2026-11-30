@@ -87,8 +87,28 @@ function parseWeeks(weekStr) {
 function mergeAndDistinctCourses(courses) {
     if (!Array.isArray(courses) || courses.length <= 1) return courses;
 
-    const grouped = {};
+    // 强智部分模板会在同一格渲染两个内容块：一个只有课程名、一个带教师但名字被教务元信息污染。
+    // 清洗后两者名称一致、教师一空一有，需先按「课程名+时间+地点」合并，保留非空教师。
+    const preMerged = new Map();
     courses.forEach(c => {
+        const name = (c.name || "").trim();
+        const day = c.day || 0;
+        const position = (c.position || "").trim();
+        const weeksKey = (Array.isArray(c.weeks) ? [...c.weeks].sort((a, b) => a - b) : []).join(",");
+        const key = `${day}|${name}|${c.startSection}-${c.endSection}|${position}|${weeksKey}`;
+
+        const existing = preMerged.get(key);
+        if (!existing) {
+            preMerged.set(key, { ...c, name, position });
+            return;
+        }
+        // 教师取非空值，缺失时回退到已有值
+        if (!existing.teacher && c.teacher) existing.teacher = c.teacher;
+        if (existing.credit == null && c.credit != null) existing.credit = c.credit;
+    });
+
+    const grouped = {};
+    [...preMerged.values()].forEach(c => {
         const name = c.name || "";
         const teacher = c.teacher || "";
         const position = c.position || "";
@@ -176,10 +196,22 @@ function mergeAndDistinctCourses(courses) {
 /**
  * 从课程块 HTML 中提取课程名。
  * 强智把教师/周次/教室放在带 title 的 font 里，剥离后剩余的文本即课程名。
+ *
+ * 伊犁师大的课程块会在课程名后拼接一段教务元信息，形如：
+ *   高等数学【教学楼A】通知单编号：202620271000293班级：计算机2024-[1-2]班备注：(讲课:36,实验:36)
+ * 这段文本不属于课程名，需在「【地点】」或「通知单编号」处截断。
+ *
  * @param {Element} blockEl 课程块元素
  * @returns {string}
  */
 function extractCourseName(blockEl) {
+    // 若模板显式提供了课程名节点，直接采用，避免后续文本清洗误伤
+    const nameNode = blockEl.querySelector('[title="课程名称"], [title="课程"]');
+    if (nameNode) {
+        const explicit = (nameNode.textContent || "").replace(/[\u00a0\s]+/g, " ").trim();
+        if (explicit) return explicit;
+    }
+
     const clone = blockEl.cloneNode(true);
     // 只剥离承载教师/周次/教室的节点，避免误删课程名本身所在的节点
     clone.querySelectorAll("[title]").forEach(n => {
@@ -192,6 +224,14 @@ function extractCourseName(blockEl) {
     let name = (clone.textContent || "")
         .replace(/[\u00a0\s]+/g, " ")
         .replace(/[●★○※◆■□▶►]/g, "")
+        .trim();
+
+    // 截断强智拼接的教务元信息：从「【」或「通知单编号」处开始都不属于课程名
+    name = name
+        .replace(/【[^】]*】.*$/, "")
+        .replace(/[（(]?通知单编号.*$/, "")
+        .replace(/班级[:：].*$/, "")
+        .replace(/备注[:：].*$/, "")
         .trim();
 
     // 部分模板会把周次/节次写在同一段文本里，截断掉
@@ -445,9 +485,13 @@ function extractTimeSlots(doc) {
 
     const slots = new Map();
 
-    // 1) 优先扫描显式作息表（含“作息 / 节次时间 / 上课时间”字样）
+    // 只扫描**显式作息表**（表格文本中出现“作息/节次时间/上课时间”字样）。
+    //
+    // 不能把课表表格 #timetable / #kbtable 纳入扫描范围：
+    // 课表行首或单元格里出现的时间属于个别课程的上课时间或教室开放时间，
+    // 并不等于全校作息；一旦误采会写入错误作息且难以察觉。
     const scheduleTables = Array.from(doc.querySelectorAll("table")).filter(table => {
-        if (table.id === "timetable" || table.id === "kbtable") return true;
+        if (table.id === "timetable" || table.id === "kbtable") return false;
         const text = (table.textContent || "").replace(/\s/g, "");
         return /作息|节次时间|上课时间/.test(text);
     });
@@ -603,12 +647,28 @@ async function fetchCourses(semesterId) {
 // 保存与流程
 // ---------------------------------------------------------------------------
 
+/**
+ * 保存课表配置。
+ *
+ * 注意：不要为取不到的字段填造数值。
+ * App 对「未提供的字段」会沿用当前课表已有配置，而填入假值会把它覆盖掉
+ * （曾因总周数兜底 20、开学日期缺失，导致课表被写成 20 周且沿用上一学期的开学日期）。
+ * 因此这里只在确实解析到值时才写入对应字段。
+ *
+ * @param {string|null} semesterStartDate 开学日期 YYYY-MM-DD
+ * @param {number|null} totalWeeks 总周数
+ * @returns {Promise<boolean>}
+ */
 async function saveAppConfig(semesterStartDate, totalWeeks) {
     const config = {
-        semesterTotalWeeks: totalWeeks || 20,
         firstDayOfWeek: 1
     };
-    if (semesterStartDate) config.semesterStartDate = semesterStartDate;
+    if (Number.isInteger(totalWeeks) && totalWeeks > 0) {
+        config.semesterTotalWeeks = totalWeeks;
+    }
+    if (semesterStartDate) {
+        config.semesterStartDate = semesterStartDate;
+    }
 
     try {
         await window.shiguangBridgePromise.saveCourseConfig(JSON.stringify(config));
