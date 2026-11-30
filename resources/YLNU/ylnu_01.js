@@ -51,27 +51,6 @@ function parseWeeks(weekStr) {
 function mergeAndDistinctCourses(courses) {
     if (!Array.isArray(courses) || courses.length <= 1) return courses;
 
-    // 强智同一格的两个内容块可能一块带教师、一块不带（其余字段一致）。
-    // 官方合并逻辑的分组键包含 teacher，会把它们当成两门课，因此先按
-    // 「课程名+星期+节次+周次+教室」归并，教师取非空值。
-    const preMerged = new Map();
-    courses.forEach(c => {
-        const key = [
-            c.day || 0, c.name || "",
-            `${c.startSection}-${c.endSection}`,
-            (c.weeks || []).join(","),
-            c.position || ""
-        ].join("|");
-
-        const hit = preMerged.get(key);
-        if (!hit) {
-            preMerged.set(key, { ...c });
-            return;
-        }
-        if (!hit.teacher && c.teacher) hit.teacher = c.teacher;
-    });
-    courses = [...preMerged.values()];
-
     const list = courses.map(c => ({
         ...c,
         name: c.name || "",
@@ -238,6 +217,56 @@ function stripSuffixGroups(text) {
 }
 
 /**
+ * 解析行首节次标签。
+ *
+ * 伊犁师大采用「大节」制，行首写作“第一大节”“第二大节”……
+ * 每个大节含 2 个小节，因此第 N 大节 => 第 (2N-1)、(2N) 节。
+ * 同时兼容直接写小节的“第1,2节”“第1节”。
+ *
+ * @param {string} label 去掉空白后的行首文本
+ * @returns {[number, number]|null} [起始节, 结束节]
+ */
+function parseRowSection(label) {
+    // 小节区间：“第1,2节”“第1-2节”
+    const pair = label.match(/第?(\d{1,2})[，,~\-](\d{1,2})节/);
+    if (pair) {
+        return [Math.min(+pair[1], +pair[2]), Math.max(+pair[1], +pair[2])];
+    }
+
+    // 大节：“第一大节”“第2大节”
+    const big = label.match(/第([一二三四五六七八九十\d]+)大节/);
+    if (big) {
+        const n = parseChineseNumber(big[1]);
+        if (n > 0) return [2 * n - 1, 2 * n];
+    }
+
+    // 单小节：“第1节”
+    const single = label.match(/第?(\d{1,2})节/);
+    if (single) return [+single[1], +single[1]];
+
+    return null;
+}
+
+/**
+ * 解析中文数字或阿拉伯数字（支持 1~20，够覆盖节次）
+ * @param {string} s 形如 "一" / "十" / "十二" / "3"
+ * @returns {number} 数值，失败返回 0
+ */
+function parseChineseNumber(s) {
+    if (/^\d+$/.test(s)) return parseInt(s, 10);
+
+    const digits = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+    if (s === "十") return 10;
+    if (s.length === 2 && s[0] === "十") return 10 + (digits[s[1]] || 0);
+    if (s.length === 2 && s[1] === "十") return (digits[s[0]] || 0) * 10;
+    if (s.length === 3 && s[1] === "十") return (digits[s[0]] || 0) * 10 + (digits[s[2]] || 0);
+    if (s.length === 1) return digits[s] || 0;
+
+    return 0;
+}
+
+/**
  * 解析课表页面为课程数组
  * @param {Document} doc 课表页文档
  * @returns {Array<Object>}
@@ -249,20 +278,22 @@ function parseTimetableToModel(doc) {
 
     const rows = Array.from(table.querySelectorAll("tr"));
 
-    // 表头固定为“节次 + 星期一~星期日”共 8 列
-    const WEEK_NAMES = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+    // 表头形如“节次 + 星期一~星期日”。
+    // 注意周末列可能合并为一列，部分模板也会把周日写作“星期天”，
+    // 因此只要求能识别出星期列即可，不强求 7 列。
+    const WEEK_NAMES = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "星期天"];
     let columnDays = null;
     for (const row of rows) {
         const days = [];
         Array.from(row.querySelectorAll("th, td")).forEach(cell => {
             const text = (cell.textContent || "").replace(/\s/g, "");
             const idx = WEEK_NAMES.findIndex(n => text === n || text.includes(n));
-            if (idx >= 0) days.push(idx + 1);
+            if (idx >= 0) days.push(idx + 1 > 7 ? 7 : idx + 1);
         });
-        if (days.length === WEEK_NAMES.length) { columnDays = days; break; }
+        if (days.length >= 5) { columnDays = days; break; }
     }
 
-    // 表头是解析的前提；取不到说明页面结构不符，不猜测列序
+    // 取不到星期表头说明页面结构不符，不猜测列序
     if (!columnDays) return [];
 
     const raw = [];
@@ -277,16 +308,10 @@ function parseTimetableToModel(doc) {
         if (WEEK_NAMES.some(n => label.includes(n))) return;
         if (label.includes("节次") && row.querySelectorAll("div").length === 0) return;
 
-        // 行首节次，形如“第1,2节”。解析不出则跳过该行，不按行号臆测
-        const pair = label.match(/第?(\d{1,2})[，,~\-](\d{1,2})节/);
-        let section;
-        if (pair) {
-            section = [Math.min(+pair[1], +pair[2]), Math.max(+pair[1], +pair[2])];
-        } else {
-            const single = label.match(/^第?(\d{1,2})节/);
-            if (!single) return;
-            section = [+single[1], +single[1]];
-        }
+        // 行首节次。伊犁师大采用“大节”制，行首写作“第一大节”“第二大节”，
+        // 每个大节对应该大节的第 1、2 小节（如第一大节 = 第1,2节）。
+        const section = parseRowSection(label);
+        if (!section) return;
 
         // 首列为节次列，其后依次是星期一~星期日
         const offset = Math.max(0, cells.length - columnDays.length);
@@ -436,9 +461,29 @@ async function fetchSemesterInfo(semesterId) {
 /**
  * 获取并解析指定学期的课程
  */
+/**
+ * 获取并解析指定学期的课程
+ * @param {string} semesterId 学期 ID
+ * @returns {Promise<{courses:Array<Object>, diagnostic:string}>}
+ */
 async function fetchCourses(semesterId) {
     const html = await requestCoursePage(semesterId);
-    return parseTimetableToModel(new DOMParser().parseFromString(html, "text/html"));
+    const doc = new DOMParser().parseFromString(html, "text/html");
+
+    const table = doc.getElementById("timetable");
+    const courses = table ? parseTimetableToModel(doc) : [];
+
+    // 诊断信息：区分“登录失效 / 页面结构变化 / 该学期无课”
+    let diagnostic = "";
+    if (!table) {
+        diagnostic = "未取到课表表格，可能登录已失效或该学期课表未开放";
+    } else if (courses.length === 0) {
+        const rows = Array.from(table.querySelectorAll("tr"));
+        const firstLabel = (rows[1]?.querySelector("th, td")?.textContent || "").replace(/\s/g, "");
+        diagnostic = `课表表格存在但未解析出课程（行数 ${rows.length}，首行节次标签「${firstLabel}」）`;
+    }
+
+    return { courses, diagnostic };
 }
 
 // 配置保存
@@ -502,9 +547,9 @@ async function runImportFlow() {
 
         // 5. 获取课程
         window.shiguangBridge.showToast("正在请求课程数据...");
-        const finalCourses = await fetchCourses(semesterId);
+        const { courses: finalCourses, diagnostic } = await fetchCourses(semesterId);
         if (finalCourses.length === 0) {
-            window.shiguangBridge.showToast("未发现课程，请检查学期选择或登录状态。");
+            await window.shiguangBridgePromise.showAlert("未发现课程", diagnostic || "请检查学期选择或登录状态。", "确定");
             return;
         }
 
