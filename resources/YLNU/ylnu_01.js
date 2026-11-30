@@ -395,24 +395,29 @@ function parseTimetable(doc) {
             // 每个格子里 .kbcontent（可见完整块）与 .kbcontent1（display:none 缩略副本）并存。
             // 只取可见块，否则同一门课会被解析两次。
             // 判定依据是实际显示状态而非类名：真实页面中 kbcontent1 恒为 display:none。
+            // 每个格子里通常同时存在 .kbcontent 与 .kbcontent1 两个块。
+            //
+            // 不同强智模板对这两块的显示控制不一样：
+            //   - 部分模板：.kbcontent 可见、.kbcontent1 为 display:none 缩略副本
+            //   - 伊犁师大实测：**两块都可能带 display:none**（由页面脚本控制显隐），
+            //     首个单元格即为 display:none 的 kbcontent1
+            // 因此不能按显示状态过滤，否则一条课程都拿不到。
+            // 改为：保留所有非空块，依赖下方的「内容签名去重」消除重复。
             const allBlocks = Array.from(cell.querySelectorAll("div.kbcontent, div.kbcontent1"));
-            const visibleBlocks = allBlocks.filter(el => {
-                const inline = (el.style && el.style.display || "").toLowerCase();
-                if (inline === "none") return false;
-                if (el.hidden) return false;
-                return true;
-            });
-            // 若某模板把内容放在无上述类名的 div 中，退化为取单元格内第一个含文本的 div
-            const blocks = visibleBlocks.length > 0
-                ? visibleBlocks
-                : Array.from(cell.querySelectorAll("div")).filter(el => {
-                    if ((el.style && el.style.display || "").toLowerCase() === "none") return false;
-                    return (el.textContent || "").trim().length > 2;
-                }).slice(0, 1);
+            const blocks = allBlocks.length > 0
+                ? allBlocks
+                : Array.from(cell.querySelectorAll("div")).filter(el => (el.textContent || "").trim().length > 2).slice(0, 1);
+
+            // 同一门课的两个块内容可能不完全相同（一个带教师信息、一个不带），
+            // 因此用「课程名 + 周次 + 节次」作为签名去重，而不是整段 HTML 比对。
+            const seenSignatures = new Set();
 
             blocks.forEach(blockEl => {
                 const rawHtml = (blockEl.innerHTML || "").trim();
-                if (!rawHtml || rawHtml === "&nbsp;") return;
+                // 空块形如 "&nbsp;"、"" 或仅含二维码占位，直接跳过
+                if (!rawHtml) return;
+                const plainText = (blockEl.textContent || "").replace(/[\u00a0\s]+/g, "").trim();
+                if (!plainText) return;
 
                 // 一个格子里可能挤了多门课，强智用长横线分隔。
                 // 分隔符字符与长度各校不一：ASCII 连字符、em-dash、en-dash 均有出现，
@@ -446,6 +451,21 @@ function parseTimetable(doc) {
                     // 节次优先取课程块内标注，其次取行首标注
                     const sections = parseSectionsFromText(weekText) || rowSections;
                     if (!sections) return;
+
+                    // 同一门课在 .kbcontent 与 .kbcontent1 中会出现两次
+                    // （其中一份可能缺少教师信息），按「课程名+周次+节次」签名去重。
+                    // 教师/教室在一份缺失时由 mergeAndDistinctCourses 合并补齐。
+                    const sig = `${name}|${day}|${sections.start}-${sections.end}|${weeks.join(",")}`;
+                    if (seenSignatures.has(sig)) {
+                        // 已存在同签名记录：若新块带了教师而旧记录没有，补上
+                        const existing = rawCourses.find(
+                            c => `${c.name}|${c.day}|${c.startSection}-${c.endSection}|${c.weeks.join(",")}` === sig
+                        );
+                        if (existing && !existing.teacher && teacher) existing.teacher = teacher;
+                        if (existing && !existing.position && position) existing.position = position;
+                        return;
+                    }
+                    seenSignatures.add(sig);
 
                     rawCourses.push({
                         name: name,
