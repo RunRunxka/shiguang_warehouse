@@ -87,24 +87,46 @@ function parseWeeks(weekStr) {
 function mergeAndDistinctCourses(courses) {
     if (!Array.isArray(courses) || courses.length <= 1) return courses;
 
-    // 强智部分模板会在同一格渲染两个内容块：一个只有课程名、一个带教师但名字被教务元信息污染。
-    // 清洗后两者名称一致、教师一空一有，需先按「课程名+时间+地点」合并，保留非空教师。
+    // 强智同一格常渲染两个内容块，二者「课程名+星期+节次+周次」相同，
+    // 但教师与教室可能一块有一块无（或分散在不同块中）。
+    // 因此合并键**不能包含 position / teacher**，否则只要其中一项一空一有就合不上，
+    // 课程条数会翻倍。合并时逐字段取非空值。
     const preMerged = new Map();
     courses.forEach(c => {
         const name = (c.name || "").trim();
         const day = c.day || 0;
+        const teacher = (c.teacher || "").trim();
         const position = (c.position || "").trim();
         const weeksKey = (Array.isArray(c.weeks) ? [...c.weeks].sort((a, b) => a - b) : []).join(",");
-        const key = `${day}|${name}|${c.startSection}-${c.endSection}|${position}|${weeksKey}`;
+        const baseKey = `${day}|${name}|${c.startSection}-${c.endSection}|${weeksKey}`;
 
-        const existing = preMerged.get(key);
-        if (!existing) {
-            preMerged.set(key, { ...c, name, position });
+        // 同一格的两个块在「课程名+星期+节次+周次」上完全一致，
+        // 但可能一块有教师、一块没有；也可能一块有教室、一块没有。
+        // 因此合并时按 baseKey 分桶，桶内再判断是否属于同一门课：
+        //   - 两边都有教师且不同 → 视为不同课程（分班上课），不合并
+        //   - 其余情况（一空一有、两边相同）→ 合并，逐字段取非空值
+        const bucket = preMerged.get(baseKey);
+        if (!bucket) {
+            preMerged.set(baseKey, { ...c, name, teacher, position });
             return;
         }
-        // 教师取非空值，缺失时回退到已有值
-        if (!existing.teacher && c.teacher) existing.teacher = c.teacher;
-        if (existing.credit == null && c.credit != null) existing.credit = c.credit;
+
+        const sameTeacher = !bucket.teacher || !teacher || bucket.teacher === teacher;
+        if (!sameTeacher) {
+            // 不同教师：另建一条，用后缀区分
+            const altKey = `${baseKey}|${teacher}`;
+            const alt = preMerged.get(altKey);
+            if (!alt) {
+                preMerged.set(altKey, { ...c, name, teacher, position });
+            } else {
+                if (!alt.position && position) alt.position = position;
+            }
+            return;
+        }
+
+        if (!bucket.teacher && teacher) bucket.teacher = teacher;
+        if (!bucket.position && position) bucket.position = position;
+        if (bucket.credit == null && c.credit != null) bucket.credit = c.credit;
     });
 
     const grouped = {};
