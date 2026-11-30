@@ -8,9 +8,20 @@ const URL_COURSE = `${BASE_URL}/jsxsd/xskb/xskb_list.do`;    // 学期理论课�
 
 const WEEKDAY_LABELS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
 
-// 作息时间兜底值：仅在页面内提取不到时间时使用。
-// 若与本校实际作息不符，请填写后重新导入（null 表示不导入作息，保留 App 现有设置）。
-const FALLBACK_TIME_SLOTS = null;
+// 伊犁师范大学作息时间（第 1~10 节，每节 45 分钟）。
+// 强智课表页的行首节次列通常不携带每节起止时间，因此以本校实际作息作为基准值。
+const FALLBACK_TIME_SLOTS = [
+    { number: 1, startTime: "10:00", endTime: "10:45" },
+    { number: 2, startTime: "10:55", endTime: "11:40" },
+    { number: 3, startTime: "12:20", endTime: "13:05" },
+    { number: 4, startTime: "13:15", endTime: "14:00" },
+    { number: 5, startTime: "16:00", endTime: "16:45" },
+    { number: 6, startTime: "16:55", endTime: "17:40" },
+    { number: 7, startTime: "18:10", endTime: "18:55" },
+    { number: 8, startTime: "19:05", endTime: "19:50" },
+    { number: 9, startTime: "21:00", endTime: "21:45" },
+    { number: 10, startTime: "21:55", endTime: "22:40" }
+];
 
 // ---------------------------------------------------------------------------
 // 工具函数
