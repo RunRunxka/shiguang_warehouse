@@ -464,26 +464,11 @@ async function fetchSemesterInfo(semesterId) {
 /**
  * 获取并解析指定学期的课程
  * @param {string} semesterId 学期 ID
- * @returns {Promise<{courses:Array<Object>, diagnostic:string}>}
+ * @returns {Promise<Array<Object>>}
  */
 async function fetchCourses(semesterId) {
     const html = await requestCoursePage(semesterId);
-    const doc = new DOMParser().parseFromString(html, "text/html");
-
-    const table = doc.getElementById("timetable");
-    const courses = table ? parseTimetableToModel(doc) : [];
-
-    // 诊断信息：区分“登录失效 / 页面结构变化 / 该学期无课”
-    let diagnostic = "";
-    if (!table) {
-        diagnostic = "未取到课表表格，可能登录已失效或该学期课表未开放";
-    } else if (courses.length === 0) {
-        const rows = Array.from(table.querySelectorAll("tr"));
-        const firstLabel = (rows[1]?.querySelector("th, td")?.textContent || "").replace(/\s/g, "");
-        diagnostic = `课表表格存在但未解析出课程（行数 ${rows.length}，首行节次标签「${firstLabel}」）`;
-    }
-
-    return { courses, diagnostic };
+    return parseTimetableToModel(new DOMParser().parseFromString(html, "text/html"));
 }
 
 // 配置保存
@@ -547,9 +532,9 @@ async function runImportFlow() {
 
         // 5. 获取课程
         window.shiguangBridge.showToast("正在请求课程数据...");
-        const { courses: finalCourses, diagnostic } = await fetchCourses(semesterId);
+        const finalCourses = await fetchCourses(semesterId);
         if (finalCourses.length === 0) {
-            await window.shiguangBridgePromise.showAlert("未发现课程", diagnostic || "请检查学期选择或登录状态。", "确定");
+            window.shiguangBridge.showToast("未发现课程，请检查学期选择或登录状态。");
             return;
         }
 
