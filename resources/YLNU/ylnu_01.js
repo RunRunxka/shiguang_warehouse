@@ -625,31 +625,73 @@ async function fetchSemesterList() {
  * @param {string} semesterId 学期 ID
  * @returns {Promise<{startDate:string|null, totalWeeks:number|null}>}
  */
-async function fetchSemesterInfo(semesterId) {
-    const html = await requestSemesterDetailPage(semesterId);
-    const doc = new DOMParser().parseFromString(html, "text/html");
-
+/**
+ * 从周历页文档中解析开学日期与总周数（纯函数，便于测试）。
+ *
+ * 伊犁师大真实结构（jxzl_query，表格 id=kbtable，layui-table，22 行 × 9 列）：
+ *   - 日期单元格带 title="2026年08月31"（不带「日」字）
+ *   - **页面中可能残留上一学期的日期**（实际采集到首个 title 是 2020年09月05），
+ *     因此不能简单取第一个匹配项，必须结合所选学期的学年学期号筛选。
+ *   - 行首为周次序号
+ *
+ * @param {Document} doc 周历页文档
+ * @param {string} semesterId 形如 "2026-2027-1"
+ * @returns {{startDate:string|null, totalWeeks:number|null}}
+ */
+function parseCalendarDoc(doc, semesterId) {
     let startDate = null;
     let totalWeeks = null;
 
     const table = doc.getElementById("kbtable") || doc.getElementById("timetable");
     const scope = table || doc;
 
-    // 开学日期：周历中带 title="YYYY年MM月DD日" 的日期单元格
+    // 从学期号取学年：2026-2027-1 → 起始年 2026；若为第 2 学期，开学在次年
+    const semMatch = String(semesterId || "").match(/^(\d{4})-(\d{4})-(\d)$/);
+    const academicStartYear = semMatch ? Number(semMatch[1]) : null;
+    const term = semMatch ? Number(semMatch[3]) : null;
+
+    // 收集所有合法日期
+    const dates = [];
     for (const cell of Array.from(scope.querySelectorAll("[title]"))) {
         const title = (cell.getAttribute("title") || "").trim();
-        // 强智周历 title 常见为「2025年09月01」，部分模板带「日」字
         const match = title.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
-        if (match) {
-            startDate = `${match[1]}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`;
-            break;
-        }
+        if (!match) continue;
+
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) continue;
+
+        dates.push({
+            year,
+            month,
+            iso: `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`
+        });
     }
 
-    // 总周数：行首节次列里能解析为整数的最大值
+    if (dates.length > 0) {
+        let candidates = dates;
+
+        // 依据学期号过滤：第 1 学期开学在起始年 7~11 月，第 2 学期在次年 1~4 月
+        if (academicStartYear && term) {
+            const filtered = dates.filter(d => {
+                if (term === 1) {
+                    return d.year === academicStartYear && d.month >= 7 && d.month <= 11;
+                }
+                return d.year === academicStartYear + 1 && d.month >= 1 && d.month <= 4;
+            });
+            if (filtered.length > 0) candidates = filtered;
+        }
+
+        // 取最早的合法日期作为开学日期
+        candidates.sort((a, b) => a.iso.localeCompare(b.iso));
+        startDate = candidates[0].iso;
+    }
+
+    // 总周数：优先取行首可解析为整数的最大值（周历首列为周次序号）
     const rows = table ? Array.from(table.querySelectorAll("tr")) : [];
     for (const row of rows) {
-        const firstTd = row.querySelector("td");
+        const firstTd = row.querySelector("td, th");
         if (!firstTd) continue;
         const n = parseInt((firstTd.textContent || "").trim(), 10);
         if (!isNaN(n) && n > 0 && (totalWeeks === null || n > totalWeeks)) {
@@ -660,6 +702,17 @@ async function fetchSemesterInfo(semesterId) {
     if (totalWeeks !== null && (totalWeeks < 8 || totalWeeks > 40)) totalWeeks = null;
 
     return { startDate, totalWeeks };
+}
+
+/**
+ * 请求周历页并解析开学日期与总周数。
+ * @param {string} semesterId 形如 "2026-2027-1"
+ * @returns {Promise<{startDate:string|null, totalWeeks:number|null}>}
+ */
+async function fetchSemesterInfo(semesterId) {
+    const html = await requestSemesterDetailPage(semesterId);
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    return parseCalendarDoc(doc, semesterId);
 }
 
 /**
