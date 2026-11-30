@@ -243,55 +243,58 @@ function stripSuffixGroups(text) {
  * @returns {Array<Object>}
  */
 function parseTimetableToModel(doc) {
-    const table = doc.getElementById("timetable") || doc.getElementById("kbtable");
+    // 课表页（xskb_list.do）的课表固定为 id="timetable"
+    const table = doc.getElementById("timetable");
     if (!table) return [];
 
     const rows = Array.from(table.querySelectorAll("tr"));
 
-    // 通过表头确定星期列序
+    // 表头固定为“节次 + 星期一~星期日”共 8 列
+    const WEEK_NAMES = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
     let columnDays = null;
     for (const row of rows) {
         const days = [];
         Array.from(row.querySelectorAll("th, td")).forEach(cell => {
             const text = (cell.textContent || "").replace(/\s/g, "");
-            const names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
-            const idx = names.findIndex(n => text === n || text.includes(n));
+            const idx = WEEK_NAMES.findIndex(n => text === n || text.includes(n));
             if (idx >= 0) days.push(idx + 1);
         });
-        if (days.length >= 5) { columnDays = days; break; }
+        if (days.length === WEEK_NAMES.length) { columnDays = days; break; }
     }
 
+    // 表头是解析的前提；取不到说明页面结构不符，不猜测列序
+    if (!columnDays) return [];
+
     const raw = [];
-    let rowIndex = 0;
 
     rows.forEach(row => {
         const cells = Array.from(row.querySelectorAll("td"));
         if (cells.length === 0) return;
 
-        // 跳过表头行
         const label = (row.querySelector("th")?.textContent || cells[0].textContent || "").replace(/\s/g, "");
-        const names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
-        if (names.some(n => label.includes(n))) return;
+
+        // 跳过表头行
+        if (WEEK_NAMES.some(n => label.includes(n))) return;
         if (label.includes("节次") && row.querySelectorAll("div").length === 0) return;
 
-        // 行首节次范围
+        // 行首节次，形如“第1,2节”。解析不出则跳过该行，不按行号臆测
         const pair = label.match(/第?(\d{1,2})[，,~\-](\d{1,2})节/);
         let section;
         if (pair) {
             section = [Math.min(+pair[1], +pair[2]), Math.max(+pair[1], +pair[2])];
         } else {
-            const single = label.match(/^第?(\d{1,2})节/) || label.match(/^(\d{1,2})(?!\d)/);
-            section = single ? [+single[1], +single[1]] : [rowIndex * 2 + 1, rowIndex * 2 + 2];
+            const single = label.match(/^第?(\d{1,2})节/);
+            if (!single) return;
+            section = [+single[1], +single[1]];
         }
-        rowIndex++;
 
-        const dayCount = columnDays ? columnDays.length : 7;
-        const offset = columnDays ? Math.max(0, cells.length - dayCount) : (cells.length >= 8 ? 1 : 0);
+        // 首列为节次列，其后依次是星期一~星期日
+        const offset = Math.max(0, cells.length - columnDays.length);
 
-        for (let i = 0; i < dayCount; i++) {
+        for (let i = 0; i < columnDays.length; i++) {
             const cell = cells[i + offset];
             if (!cell) continue;
-            const day = columnDays ? columnDays[i] : i + 1;
+            const day = columnDays[i];
 
             parseCell(cell).forEach(item => {
                 const weeks = parseWeeks(item.weeksText);
@@ -387,7 +390,8 @@ async function fetchSemesterInfo(semesterId) {
     const html = await requestSemesterDetailPage(semesterId);
     const doc = new DOMParser().parseFromString(html, "text/html");
 
-    const table = doc.getElementById("kbtable") || doc.getElementById("timetable");
+    // 教学周历页（jxzl_query）的课表固定为 id="kbtable"
+    const table = doc.getElementById("kbtable");
     const scope = table || doc;
 
     const semMatch = String(semesterId || "").match(/^(\d{4})-(\d{4})-(\d)$/);
