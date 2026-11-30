@@ -216,6 +216,55 @@ function mergeAndDistinctCourses(courses) {
 }
 
 /**
+ * 从字符串末尾剥离「含学时关键词的括号组」，支持任意嵌套深度。
+ *
+ * 例：
+ *   "马克思主义基本原理((讲课:52,实验:14),讲课:48)" -> "马克思主义基本原理"
+ *   "Web开发技术(讲课:36,实验:36)"                  -> "Web开发技术"
+ *   "大学英语(上)"                                   -> "大学英语(上)"（无学时关键词，保留）
+ *
+ * @param {string} text 原始文本
+ * @returns {string} 剥离后的文本
+ */
+function stripSuffixGroups(text) {
+    const HOUR_KEYWORDS = /讲课|实验|上机|实践|理论/;
+    let result = String(text || "").trim();
+
+    for (let guard = 0; guard < 10; guard++) {
+        const trimmed = result.replace(/[\s\u00a0]+$/, "");
+        if (!trimmed) break;
+
+        const lastChar = trimmed[trimmed.length - 1];
+        if (lastChar !== ")" && lastChar !== "）") break;
+
+        // 从末尾反向扫描，找到与之配对的左括号
+        let depth = 0;
+        let openIndex = -1;
+        for (let i = trimmed.length - 1; i >= 0; i--) {
+            const ch = trimmed[i];
+            if (ch === ")" || ch === "）") {
+                depth++;
+            } else if (ch === "(" || ch === "（") {
+                depth--;
+                if (depth === 0) {
+                    openIndex = i;
+                    break;
+                }
+            }
+        }
+        if (openIndex < 0) break;
+
+        const group = trimmed.slice(openIndex);
+        // 括号组内不含学时关键词 → 是课程名的一部分，停止剥离
+        if (!HOUR_KEYWORDS.test(group)) break;
+
+        result = trimmed.slice(0, openIndex).trim();
+    }
+
+    return result;
+}
+
+/**
  * 从课程块 HTML 中提取课程名。
  *
  * 伊犁师大真实结构（xskb_list.do）：
@@ -271,9 +320,18 @@ function extractCourseName(blockEl) {
         .replace(/备注[:：].*$/, "")
         .trim();
 
-    // 去除教务拼接的学时备注后缀，如「Web开发技术(讲课:36,实验:36)」「软件工程(讲课:36)」
-    // 这类括号内容只出现在其中一块，会导致同一门课的两个块名字不一致而无法合并。
-    name = name.replace(/[（(]\s*(?:讲课|实验|上机|实践|理论)\s*[:：][^)）]*[)）]\s*$/, "").trim();
+    // 去除教务拼接的学时备注后缀。这类括号只出现在其中一个内容块，
+    // 会导致同一门课两个块名称不一致而无法合并（表现为课程条数翻倍）。
+    //
+    // 真实出现过的形态（同一学期内并存）：
+    //   Web开发技术(讲课:36,实验:36)
+    //   软件工程(讲课:36)
+    //   马克思主义基本原理((讲课:52,实验:14),讲课:48)        ← 嵌套括号
+    //   数据库原理与应用((讲课:52,实验:16),讲课:52,实验:16)  ← 嵌套括号
+    //
+    // 正则无法可靠处理任意嵌套，改用平衡括号扫描：从末尾反复剥离
+    // 「以括号结尾、且括号内含学时关键词」的片段。
+    name = stripSuffixGroups(name).trim();
 
     // 部分模板会把周次/节次写在同一段文本里，截断掉
     name = name.replace(/\d+\s*[-~]\s*\d+\s*[（(]?周.*$/, "").trim();
@@ -718,7 +776,9 @@ function parseCalendarDoc(doc, semesterId) {
     if (dates.length > 0) {
         let candidates = dates;
 
-        // 依据学期号过滤：第 1 学期开学在起始年 7~11 月，第 2 学期在次年 1~4 月
+        // 依据学期号过滤：第 1 学期开学在起始年 7~11 月，第 2 学期在次年 1~4 月。
+        // 只有在能筛出结果时才采用筛选结果；筛不出时不回退到全部日期
+        // （全部日期可能包含页面残留的其它学期日期，宁可返回 null 让 App 保留原值）。
         if (academicStartYear && term) {
             const filtered = dates.filter(d => {
                 if (term === 1) {
@@ -726,12 +786,20 @@ function parseCalendarDoc(doc, semesterId) {
                 }
                 return d.year === academicStartYear + 1 && d.month >= 1 && d.month <= 4;
             });
-            if (filtered.length > 0) candidates = filtered;
+            if (filtered.length > 0) {
+                candidates = filtered;
+            } else {
+                // 学期号与页面日期完全对不上，说明页面可能不是所选学期的周历，
+                // 此时不写入开学日期，避免把残留值写进课表。
+                candidates = [];
+            }
         }
 
         // 取最早的合法日期作为开学日期
-        candidates.sort((a, b) => a.iso.localeCompare(b.iso));
-        startDate = candidates[0].iso;
+        if (candidates.length > 0) {
+            candidates.sort((a, b) => a.iso.localeCompare(b.iso));
+            startDate = candidates[0].iso;
+        }
     }
 
     // 总周数：优先取行首可解析为整数的最大值（周历首列为周次序号）
