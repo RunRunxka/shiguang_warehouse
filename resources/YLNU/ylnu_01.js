@@ -1,0 +1,738 @@
+// 伊犁师范大学(jwgl.ylnu.edu.cn) 拾光课程表适配脚本
+// 强智教务 2020 后版本（jsxsd），登录入口为 authserver.ylnu.edu.cn 统一认证。
+// 出现问题请提交 issue / PR 反馈。
+
+const BASE_URL = "https://jwgl.ylnu.edu.cn";
+const URL_CALENDAR = `${BASE_URL}/jsxsd/jxzl/jxzl_query`;    // 教学周历：学期列表 + 开学日期 + 最大周次
+const URL_COURSE = `${BASE_URL}/jsxsd/xskb/xskb_list.do`;    // 学期理论课表
+
+const WEEKDAY_LABELS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+
+// 作息时间兜底值：仅在页面内提取不到时间时使用。
+// 若与本校实际作息不符，请填写后重新导入（null 表示不导入作息，保留 App 现有设置）。
+const FALLBACK_TIME_SLOTS = null;
+
+// ---------------------------------------------------------------------------
+// 工具函数
+// ---------------------------------------------------------------------------
+
+/**
+ * 解析周次字符串，支持 "1-16周"、"1-8周(单)"、"1,3,5-9周"、"2-16周(双)" 等写法。
+ * @param {string} weekStr 原始周次文本
+ * @returns {number[]} 升序去重后的周次数组
+ */
+function parseWeeks(weekStr) {
+    const weeks = [];
+    if (!weekStr) return weeks;
+
+    let text = String(weekStr);
+
+    // 先分离单双周标记，避免干扰后续数字解析
+    let oddOnly = false;
+    let evenOnly = false;
+    if (/单/.test(text)) oddOnly = true;
+    else if (/双/.test(text)) evenOnly = true;
+
+    // 剥离节次片段："[01-02节]"、"(1-2节)"、"(第1-2节)"
+    text = text
+        .replace(/\[[^\]]*节[^\]]*\]/g, "")
+        .replace(/[（(][^)）]*节[^)）]*[)）]/g, "");
+
+    // 只保留周次相关的数字与分隔符。
+    // 这一步同时处理了「第1-16周」「1-16周(单周)」「1-16(周)」「1~16周」等写法，
+    // 无需逐一枚举中文字符与括号残渣。
+    text = text.replace(/[^0-9\-~,，、.]/g, "");
+
+    text.split(/[,，、]/).forEach(seg => {
+        seg = seg.trim();
+        if (!seg) return;
+
+        const rangeMatch = seg.match(/^(\d+)\s*[-~]\s*(\d+)$/);
+        if (rangeMatch) {
+            const start = Math.min(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            const end = Math.max(Number(rangeMatch[1]), Number(rangeMatch[2]));
+            for (let i = start; i <= end; i++) {
+                if (i > 0) weeks.push(i);
+            }
+            return;
+        }
+
+        const single = parseInt(seg, 10);
+        if (!isNaN(single) && single > 0) weeks.push(single);
+    });
+
+    let result = [...new Set(weeks)].sort((a, b) => a - b);
+    if (oddOnly) result = result.filter(w => w % 2 === 1);
+    if (evenOnly) result = result.filter(w => w % 2 === 0);
+    return result;
+}
+
+/**
+ * 节次与周次合并去重函数。
+ * 按周拆解后逐周合并连续节次，再按相同节次结构重组，可处理调课造成的跨节次/跨周次重叠。
+ * @param {Array<Object>} courses 原始课程数组
+ * @returns {Array<Object>} 合并去重后的课程数组
+ */
+function mergeAndDistinctCourses(courses) {
+    if (!Array.isArray(courses) || courses.length <= 1) return courses;
+
+    const grouped = {};
+    courses.forEach(c => {
+        const name = c.name || "";
+        const teacher = c.teacher || "";
+        const position = c.position || "";
+        const day = c.day || 0;
+
+        const key = `${day}|${name}|${teacher}|${position}`;
+        if (!grouped[key]) {
+            grouped[key] = { name, teacher, position, day, weeksMap: {} };
+        }
+
+        const weeksArr = Array.isArray(c.weeks) ? [...new Set(c.weeks)] : [];
+        weeksArr.forEach(w => {
+            if (!grouped[key].weeksMap[w]) grouped[key].weeksMap[w] = [];
+            grouped[key].weeksMap[w].push({ start: c.startSection, end: c.endSection });
+        });
+    });
+
+    const finalResult = [];
+    Object.values(grouped).forEach(group => {
+        const sortedWeeks = Object.keys(group.weeksMap).map(Number).sort((a, b) => a - b);
+        const processedWeeksMap = {};
+
+        sortedWeeks.forEach(w => {
+            const parts = group.weeksMap[w].slice().sort((a, b) => a.start - b.start || a.end - b.end);
+            const mergedParts = [];
+            let cur = { start: parts[0].start, end: parts[0].end };
+            for (let i = 1; i < parts.length; i++) {
+                if (cur.end + 1 >= parts[i].start) {
+                    cur.end = Math.max(cur.end, parts[i].end);
+                } else {
+                    mergedParts.push(cur);
+                    cur = { start: parts[i].start, end: parts[i].end };
+                }
+            }
+            mergedParts.push(cur);
+            processedWeeksMap[w] = mergedParts;
+        });
+
+        const sectionsMap = {};
+        sortedWeeks.forEach(w => {
+            const parts = processedWeeksMap[w];
+            const sig = parts.map(p => `${p.start}-${p.end}`).join("|");
+            if (!sectionsMap[sig]) sectionsMap[sig] = { sections: parts, weeks: [] };
+            sectionsMap[sig].weeks.push(w);
+        });
+
+        Object.values(sectionsMap).forEach(secGroup => {
+            secGroup.sections.forEach(sec => {
+                finalResult.push({
+                    name: group.name,
+                    teacher: group.teacher,
+                    position: group.position,
+                    day: group.day,
+                    startSection: sec.start,
+                    endSection: sec.end,
+                    weeks: secGroup.weeks
+                });
+            });
+        });
+    });
+
+    let output = finalResult.sort((a, b) => {
+        return (a.day || 0) - (b.day || 0) ||
+            (a.startSection || 0) - (b.startSection || 0) ||
+            a.name.localeCompare(b.name) ||
+            a.weeks[0] - b.weeks[0];
+    });
+
+    // 合并会丢掉 credit，按「课程名 + 教师」回填，避免同名不同课的学分串号
+    const creditMap = {};
+    courses.forEach(c => {
+        if (c.credit != null) {
+            const key = `${c.name}|${c.teacher || ""}`;
+            if (creditMap[key] == null) creditMap[key] = c.credit;
+        }
+    });
+    output = output.map(c => {
+        const credit = creditMap[`${c.name}|${c.teacher || ""}`];
+        return credit != null ? { ...c, credit } : c;
+    });
+
+    return output;
+}
+
+/**
+ * 从课程块 HTML 中提取课程名。
+ * 强智把教师/周次/教室放在带 title 的 font 里，剥离后剩余的文本即课程名。
+ * @param {Element} blockEl 课程块元素
+ * @returns {string}
+ */
+function extractCourseName(blockEl) {
+    const clone = blockEl.cloneNode(true);
+    // 只剥离承载教师/周次/教室的节点，避免误删课程名本身所在的节点
+    clone.querySelectorAll("[title]").forEach(n => {
+        const title = (n.getAttribute("title") || "").trim();
+        if (/^(教师|老师|周次|周次\(节次\)|周次（节次）|教室|地点|上课地点|学分|课程性质)$/.test(title)) {
+            n.remove();
+        }
+    });
+
+    let name = (clone.textContent || "")
+        .replace(/[\u00a0\s]+/g, " ")
+        .replace(/[●★○※◆■□▶►]/g, "")
+        .trim();
+
+    // 部分模板会把周次/节次写在同一段文本里，截断掉
+    name = name.replace(/\d+\s*[-~]\s*\d+\s*周.*$/, "").trim();
+    return name;
+}
+
+/**
+ * 从课程块中按 title 取值（兼容 innerText 与 textContent）。
+ * @param {Element} el 课程块元素
+ * @param {string[]} titles 可能出现的 title 值
+ * @returns {string}
+ */
+function pickTitled(el, titles) {
+    for (const t of titles) {
+        const node = el.querySelector(`[title="${t}"]`);
+        if (node) return (node.textContent || "").trim();
+    }
+    return "";
+}
+
+/**
+ * 从 "1-16周(1-2节)" / "[01-02节]1-16周" 这类文本中取出节次区间。
+ * @param {string} text 周次(节次) 文本
+ * @returns {{start:number,end:number}|null}
+ */
+function parseSectionsFromText(text) {
+    if (!text) return null;
+
+    const source = String(text);
+
+    // 优先取带“节”字的区间，如 "(1-2节)"、"[01-02节]"
+    const rangeWithUnit = source.match(/(\d{1,2})\s*[-~,，]\s*(\d{1,2})\s*节/);
+    if (rangeWithUnit) {
+        const start = Math.min(Number(rangeWithUnit[1]), Number(rangeWithUnit[2]));
+        const end = Math.max(Number(rangeWithUnit[1]), Number(rangeWithUnit[2]));
+        if (start > 0) return { start, end };
+    }
+
+    // 单节形式，如 "[3节]"、"第3节"
+    const singleWithUnit = source.match(/(\d{1,2})\s*节/);
+    if (singleWithUnit) {
+        const n = Number(singleWithUnit[1]);
+        if (n > 0) return { start: n, end: n };
+    }
+
+    return null;
+}
+
+/**
+ * 从行首单元格推断节次区间（旧版 kbtable 为“第1,2节”，新版可能只有序号）。
+ * @param {Element} row 表格行
+ * @param {number} rowIndex 数据行序号（0 起）
+ * @returns {{start:number,end:number}|null}
+ */
+function parseSectionsFromRowHeader(row, rowIndex) {
+    const labelCell = row.querySelector("th") || row.querySelector("td");
+    if (labelCell) {
+        const label = (labelCell.textContent || "").replace(/\s/g, "");
+
+        // 区间形式："第1,2节"、"第1-2节"、"1~2节"
+        const pair = label.match(/第?(\d{1,2})[，,~\-](\d{1,2})节/);
+        if (pair) {
+            return {
+                start: Math.min(Number(pair[1]), Number(pair[2])),
+                end: Math.max(Number(pair[1]), Number(pair[2]))
+            };
+        }
+
+        // 单节形式，允许行首附带时间（"第1节08:00-08:45"）。
+        // 不能锚定 $，也不能在“节”后加数字否定断言——紧跟其后的往往正是时间数字。
+        const single = label.match(/^第?(\d{1,2})节/) || label.match(/^(\d{1,2})(?!\d)/);
+        if (single) {
+            const n = Number(single[1]);
+            if (n > 0 && n <= 30) return { start: n, end: n };
+        }
+    }
+
+    // 兜底：按每行两节估算（强智常见布局）
+    if (rowIndex < 0) return null;
+    const start = rowIndex * 2 + 1;
+    return { start, end: start + 1 };
+}
+
+/**
+ * 解析课表表格为课程数组。
+ * 同时支持新版 #timetable 与旧版 #kbtable 两种强智结构。
+ * @param {Document} doc 课表页文档
+ * @returns {Array<Object>}
+ */
+function parseTimetable(doc) {
+    const table = doc.getElementById("timetable") || doc.getElementById("kbtable");
+    if (!table) return [];
+
+    const rows = Array.from(table.querySelectorAll("tr"));
+
+    // 通过表头文字确定“星期列”的实际列序，避免首列是节次/时间列时错位
+    let columnDays = null;
+    for (const row of rows) {
+        const headerCells = Array.from(row.querySelectorAll("th, td"));
+        const days = [];
+        headerCells.forEach(cell => {
+            const text = (cell.textContent || "").replace(/\s/g, "");
+            const idx = WEEKDAY_LABELS.findIndex(l => text === l || text.includes(l));
+            if (idx >= 0) days.push(idx + 1);
+        });
+        // 少数模板会把周六周日合并为一列，此时表头只有 6 个星期名，
+        // 因此接受 5~7 列；只有 1~4 列说明识别到的不是课表表头。
+        if (days.length >= 5) {
+            columnDays = days;
+            break;
+        }
+    }
+
+    const rawCourses = [];
+    let dataRowIndex = 0;
+
+    rows.forEach(row => {
+        const cells = Array.from(row.querySelectorAll("td"));
+        if (cells.length === 0) return;
+
+        // 跳过表头行（星期列名或纯“节次”标题）
+        const rowLabel = (row.querySelector("th")?.textContent || cells[0].textContent || "").replace(/\s/g, "");
+        if (WEEKDAY_LABELS.some(l => rowLabel.includes(l))) return;
+        if (rowLabel.includes("节次") && row.querySelectorAll("div").length === 0) return;
+
+        const rowSections = parseSectionsFromRowHeader(row, dataRowIndex);
+        dataRowIndex++;
+
+        // 有表头映射时，按实际识别的星期列数对齐（可能是 5~7 列）；
+        // 否则按课表常见布局（首列为节次列）推算偏移。
+        const dayCount = columnDays ? columnDays.length : 7;
+        let cellOffset = 0;
+        if (columnDays) {
+            cellOffset = Math.max(0, cells.length - dayCount);
+        } else {
+            cellOffset = cells.length >= 8 ? 1 : 0;
+        }
+
+        for (let i = 0; i < dayCount; i++) {
+            const cell = cells[i + cellOffset];
+            if (!cell) continue;
+
+            const day = columnDays ? columnDays[i] : i + 1;
+
+            const blocks = Array.from(cell.querySelectorAll("div.kbcontent, div.kbcontent1, .kbcontent"));
+            blocks.forEach(blockEl => {
+                const rawHtml = (blockEl.innerHTML || "").trim();
+                if (!rawHtml || rawHtml === "&nbsp;") return;
+
+                // 一个格子里可能挤了多门课，强智用长横线分隔。
+                // 分隔符字符与长度各校不一：ASCII 连字符、em-dash、en-dash 均有出现，
+                // 长度从 5 个到 20+ 个不等，因此统一放宽。
+                const parts = rawHtml.split(/[-—–_=]{5,}/);
+
+                parts.forEach(part => {
+                    if (!part.trim()) return;
+
+                    const tempDiv = doc.createElement("div");
+                    tempDiv.innerHTML = part;
+
+                    if (!(tempDiv.textContent || "").trim()) return;
+
+                    const name = extractCourseName(tempDiv);
+                    if (!name) return;
+
+                    const teacher = pickTitled(tempDiv, ["教师", "老师"])
+                        .replace(/任课教师[:：]?/, "")
+                        .replace(/[（(][^)）]*[)）]/g, "")
+                        .trim();
+
+                    const position = pickTitled(tempDiv, ["教室", "地点", "上课地点"])
+                        .replace(/上课地点[:：]?/, "")
+                        .trim();
+
+                    const weekText = pickTitled(tempDiv, ["周次(节次)", "周次（节次）", "周次"]);
+                    const weeks = parseWeeks(weekText);
+                    if (weeks.length === 0) return;
+
+                    // 节次优先取课程块内标注，其次取行首标注
+                    const sections = parseSectionsFromText(weekText) || rowSections;
+                    if (!sections) return;
+
+                    rawCourses.push({
+                        name: name,
+                        teacher: teacher,
+                        position: position,
+                        day: day,
+                        startSection: sections.start,
+                        endSection: sections.end,
+                        weeks: weeks
+                    });
+                });
+            });
+        }
+    });
+
+    return mergeAndDistinctCourses(rawCourses);
+}
+
+/**
+ * 尝试从课表页提取节次作息时间。
+ *
+ * 强智各校模板差异较大，这里采取保守策略：只接受「一行明确对应单一节次」且有起止时间的行。
+ * 形如「第1,2节 08:00-09:35」的合并行无法拆分出每节时间，直接跳过，
+ * 避免把错误的作息写进课表（此时交给 FALLBACK_TIME_SLOTS）。
+ *
+ * @param {Document} doc 课表页文档
+ * @returns {Array<Object>|null} 提取失败返回 null
+ */
+function extractTimeSlots(doc) {
+    const timeRegex = /(\d{1,2})\s*[:：]\s*(\d{2})/g;
+
+    /** 从一行文本中解析出单节作息；不符合规则返回 null */
+    const parseRow = text => {
+        if (!text) return null;
+        const raw = String(text).replace(/[\u00a0]/g, " ");
+
+        // 取第一个时间之前的文本作为节次描述，避免把时间里的数字当成节次
+        const firstTimeIndex = raw.search(/\d{1,2}\s*[:：]\s*\d{2}/);
+        if (firstTimeIndex < 0) return null;
+
+        const sectionPart = raw.slice(0, firstTimeIndex);
+        const timePart = raw.slice(firstTimeIndex);
+
+        const times = [...timePart.matchAll(timeRegex)].map(m => ({
+            h: Number(m[1]),
+            m: Number(m[2])
+        }));
+        if (times.length < 2) return null;
+
+        // 节次号必须唯一且合法；多节合并行无法拆分，跳过
+        const numbers = (sectionPart.match(/\d{1,2}/g) || []).map(Number).filter(n => n > 0);
+        const unique = [...new Set(numbers)];
+        if (unique.length !== 1) return null;
+
+        const number = unique[0];
+        if (number < 1 || number > 30) return null;
+
+        const pad = v => String(v).padStart(2, "0");
+        const startTime = `${pad(times[0].h)}:${pad(times[0].m)}`;
+        const endTime = `${pad(times[1].h)}:${pad(times[1].m)}`;
+
+        // 合法性：时/分范围、起止先后
+        const validTime = t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+        if (!validTime(startTime) || !validTime(endTime)) return null;
+        if (startTime >= endTime) return null;
+
+        return { number, startTime, endTime };
+    };
+
+    const slots = new Map();
+
+    // 1) 优先扫描显式作息表（含“作息 / 节次时间 / 上课时间”字样）
+    const scheduleTables = Array.from(doc.querySelectorAll("table")).filter(table => {
+        if (table.id === "timetable" || table.id === "kbtable") return true;
+        const text = (table.textContent || "").replace(/\s/g, "");
+        return /作息|节次时间|上课时间/.test(text);
+    });
+
+    for (const table of scheduleTables) {
+        for (const row of Array.from(table.querySelectorAll("tr"))) {
+            const slot = parseRow(row.textContent);
+            if (!slot) continue;
+            if (!slots.has(slot.number)) slots.set(slot.number, slot);
+        }
+    }
+
+    if (slots.size === 0) return null;
+
+    const sorted = [...slots.values()].sort((a, b) => a.number - b.number);
+
+    // savePresetTimeSlots 要求节次从 1 开始连续递增；不连续说明提取不完整，放弃
+    const isContinuous = sorted.every((s, i) => s.number === i + 1);
+    if (!isContinuous) return null;
+
+    return sorted;
+}
+
+// ---------------------------------------------------------------------------
+// 网络请求
+// ---------------------------------------------------------------------------
+
+async function request(url, options) {
+    const response = await fetch(url, {
+        credentials: "include",
+        ...options
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.text();
+}
+
+const formOptions = body => ({
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body
+});
+
+/** 教学周历页（含学期下拉列表） */
+async function requestSemesterPage() {
+    return await request(URL_CALENDAR, { method: "GET" });
+}
+
+/** 指定学期的教学周历（含开学日期与周次） */
+async function requestSemesterDetailPage(semesterId) {
+    return await request(URL_CALENDAR, formOptions(`xnxq01id=${encodeURIComponent(semesterId)}`));
+}
+
+/** 指定学期的理论课表 */
+async function requestCoursePage(semesterId) {
+    return await request(
+        URL_COURSE,
+        formOptions(`jx0404id=&cj0701id=&zc=&demo=&xnxq01id=${encodeURIComponent(semesterId)}`)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 业务逻辑
+// ---------------------------------------------------------------------------
+
+/**
+ * 获取学期列表，以当前选中项为原点上下各取 3 个。
+ * @returns {Promise<{list: Array<{value:string,label:string}>, defaultIndex:number}>}
+ */
+async function fetchSemesterList() {
+    const html = await requestSemesterPage();
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const select = doc.getElementById("xnxq01id");
+    if (!select) return { list: [], defaultIndex: -1 };
+
+    const allOptions = Array.from(select.querySelectorAll("option"))
+        .map(opt => ({
+            value: (opt.value || "").trim(),
+            label: (opt.textContent || "").trim(),
+            selected: opt.hasAttribute("selected")
+        }))
+        .filter(opt => opt.value && opt.label);
+
+    if (allOptions.length === 0) return { list: [], defaultIndex: -1 };
+
+    let selectedIndex = allOptions.findIndex(o => o.selected);
+    if (selectedIndex === -1) selectedIndex = 0;
+
+    const start = Math.max(0, selectedIndex - 3);
+    const end = Math.min(allOptions.length, selectedIndex + 4);
+
+    return {
+        list: allOptions.slice(start, end),
+        defaultIndex: selectedIndex - start
+    };
+}
+
+/**
+ * 获取指定学期的开学日期与总周数。
+ * @param {string} semesterId 学期 ID
+ * @returns {Promise<{startDate:string|null, totalWeeks:number|null}>}
+ */
+async function fetchSemesterInfo(semesterId) {
+    const html = await requestSemesterDetailPage(semesterId);
+    const doc = new DOMParser().parseFromString(html, "text/html");
+
+    let startDate = null;
+    let totalWeeks = null;
+
+    const table = doc.getElementById("kbtable") || doc.getElementById("timetable");
+    const scope = table || doc;
+
+    // 开学日期：周历中带 title="YYYY年MM月DD日" 的日期单元格
+    for (const cell of Array.from(scope.querySelectorAll("[title]"))) {
+        const title = (cell.getAttribute("title") || "").trim();
+        // 强智周历 title 常见为「2025年09月01」，部分模板带「日」字
+        const match = title.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
+        if (match) {
+            startDate = `${match[1]}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`;
+            break;
+        }
+    }
+
+    // 总周数：行首节次列里能解析为整数的最大值
+    const rows = table ? Array.from(table.querySelectorAll("tr")) : [];
+    for (const row of rows) {
+        const firstTd = row.querySelector("td");
+        if (!firstTd) continue;
+        const n = parseInt((firstTd.textContent || "").trim(), 10);
+        if (!isNaN(n) && n > 0 && (totalWeeks === null || n > totalWeeks)) {
+            totalWeeks = n;
+        }
+    }
+
+    if (totalWeeks !== null && (totalWeeks < 8 || totalWeeks > 40)) totalWeeks = null;
+
+    return { startDate, totalWeeks };
+}
+
+/**
+ * 请求并解析指定学期的课程。
+ * @param {string} semesterId 学期 ID
+ * @returns {Promise<Array<Object>>}
+ */
+async function fetchCourses(semesterId) {
+    const html = await requestCoursePage(semesterId);
+    const doc = new DOMParser().parseFromString(html, "text/html");
+
+    const courses = parseTimetable(doc);
+    return { courses, doc };
+}
+
+// ---------------------------------------------------------------------------
+// 保存与流程
+// ---------------------------------------------------------------------------
+
+async function saveAppConfig(semesterStartDate, totalWeeks) {
+    const config = {
+        semesterTotalWeeks: totalWeeks || 20,
+        firstDayOfWeek: 1
+    };
+    if (semesterStartDate) config.semesterStartDate = semesterStartDate;
+
+    try {
+        await window.shiguangBridgePromise.saveCourseConfig(JSON.stringify(config));
+        return true;
+    } catch (error) {
+        window.shiguangBridge.showToast("课表配置导入失败，已跳过。");
+        return false;
+    }
+}
+
+async function saveAppTimeSlots(doc) {
+    const slots = extractTimeSlots(doc) || FALLBACK_TIME_SLOTS;
+    if (!slots || slots.length === 0) {
+        window.shiguangBridge.showToast("未获取到节次时间，作息保留 App 现有设置。");
+        return false;
+    }
+
+    try {
+        await window.shiguangBridgePromise.savePresetTimeSlots(JSON.stringify(slots));
+        return true;
+    } catch (error) {
+        window.shiguangBridge.showToast("作息导入失败，已跳过。");
+        return false;
+    }
+}
+
+/**
+ * 解析失败时输出结构性诊断信息，便于开发者一轮定位真实 DOM 结构。
+ * @param {Document} doc 课表页文档
+ */
+async function reportParseFailure(doc) {
+    const table = doc.getElementById("timetable") || doc.getElementById("kbtable");
+    const ids = Array.from(doc.querySelectorAll("[id]")).map(el => el.id).slice(0, 12);
+    const candidates = Array.from(doc.querySelectorAll("div[class*='kb'], td[class*='kb']"))
+        .map(el => el.className)
+        .filter((v, i, arr) => v && arr.indexOf(v) === i)
+        .slice(0, 6);
+
+    let sample = "（未找到课表表格）";
+    if (table) {
+        const firstCell = table.querySelector("td div");
+        sample = firstCell ? firstCell.outerHTML.slice(0, 300) : "（表格内未找到 div 内容）";
+    }
+
+    await window.shiguangBridgePromise.showAlert(
+        "未能解析到课程",
+        `请确认已选择正确的学年学期且课表已加载完毕。\n\n` +
+        `【诊断信息，可反馈给开发者】\n` +
+        `表格ID: ${table ? table.id : "无"}\n` +
+        `页面主要ID: ${ids.join(", ")}\n` +
+        `内容块class: ${candidates.join(", ") || "无"}\n` +
+        `首个单元格: ${sample}`,
+        "确定"
+    );
+}
+
+async function runImportFlow() {
+    try {
+        // 登录态检查：脚本必须在 jwgl.ylnu.edu.cn 下执行才能带上会话
+        if (!window.location.host.includes("jwgl.ylnu.edu.cn")) {
+            await window.shiguangBridgePromise.showAlert(
+                "请先登录教务系统",
+                "当前不在教务系统页面。请先完成统一身份认证登录，进入教务首页后再点击执行导入。",
+                "知道了"
+            );
+            return;
+        }
+
+        const confirmed = await window.shiguangBridgePromise.showAlert(
+            "伊犁师范大学 课表导入",
+            "请确保已成功登录教务系统。\n导入将覆盖当前课表的课程与作息设置，是否继续？",
+            "开始导入"
+        );
+        if (!confirmed) return;
+
+        // 1. 学期列表
+        window.shiguangBridge.showToast("正在获取学期列表...");
+        const { list: semesters, defaultIndex } = await fetchSemesterList();
+        if (!semesters || semesters.length === 0) {
+            await window.shiguangBridgePromise.showAlert(
+                "获取学期列表失败",
+                "未能读取学期下拉列表，可能登录状态已失效，请重新登录后重试。",
+                "确定"
+            );
+            return;
+        }
+
+        // 2. 选择学期
+        const selectedIndex = await window.shiguangBridgePromise.showSingleSelection(
+            "选择学期",
+            JSON.stringify(semesters.map(s => s.label)),
+            defaultIndex
+        );
+        if (selectedIndex === null || selectedIndex === undefined || selectedIndex < 0) {
+            window.shiguangBridge.showToast("已取消导入。");
+            return;
+        }
+        const semesterId = semesters[selectedIndex].value;
+
+        // 3. 学期信息（开学日期 + 总周数）
+        window.shiguangBridge.showToast("正在获取学期信息...");
+        const { startDate: semesterStartDate, totalWeeks } = await fetchSemesterInfo(semesterId);
+
+        // 4. 课程数据
+        window.shiguangBridge.showToast("正在请求课程数据...");
+        const { courses, doc } = await fetchCourses(semesterId);
+        if (!courses || courses.length === 0) {
+            await reportParseFailure(doc);
+            return;
+        }
+
+        // 5. 保存配置
+        await saveAppConfig(semesterStartDate, totalWeeks);
+
+        // 6. 保存作息（失败不阻断主流程）
+        await saveAppTimeSlots(doc);
+
+        // 7. 保存课程
+        try {
+            await window.shiguangBridgePromise.saveImportedCourses(JSON.stringify(courses));
+        } catch (saveError) {
+            window.shiguangBridge.showToast("课程保存失败：" + (saveError && saveError.message ? saveError.message : saveError));
+            return;
+        }
+
+        window.shiguangBridge.showToast(`导入成功，共 ${courses.length} 条课程记录`);
+        window.shiguangBridge.notifyTaskCompletion();
+    } catch (error) {
+        const msg = error && error.message ? error.message : String(error);
+        window.shiguangBridge.showToast("导入异常：" + msg);
+        console.error("[YLNU] 导入异常:", error);
+    }
+}
+
+// 仅在 App 桥接环境与浏览器测试插件中自动启动
+if (typeof window !== "undefined" && window.shiguangBridgePromise) {
+    runImportFlow();
+}
