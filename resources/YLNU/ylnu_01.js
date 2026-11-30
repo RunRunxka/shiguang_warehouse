@@ -195,17 +195,30 @@ function mergeAndDistinctCourses(courses) {
 
 /**
  * 从课程块 HTML 中提取课程名。
- * 强智把教师/周次/教室放在带 title 的 font 里，剥离后剩余的文本即课程名。
  *
- * 伊犁师大的课程块会在课程名后拼接一段教务元信息，形如：
- *   高等数学【教学楼A】通知单编号：202620271000293班级：计算机2024-[1-2]班备注：(讲课:36,实验:36)
- * 这段文本不属于课程名，需在「【地点】」或「通知单编号」处截断。
+ * 伊犁师大真实结构（xskb_list.do）：
+ *   <div class="kbcontent">
+ *     <div class="item-box"><img src="/jsxsd/jsxx/ewmck?id=..."></div>
+ *     <font onmouseover="kbtc(this)">Web开发技术</font><br>
+ *     <div class="item-box">...</div>
+ *     <font title="周次(节次)">1-18(周)</font><br>
+ *     <div class="item-box">...</div>
+ *     <font title="教室">惠远楼508</font><br>
+ *     <font title="教师">...</font><br>
+ *     <font title="教学楼">...</font><br>
+ *     <font title="通知单编号">...</font><br>
+ *     <font title="班级">...</font><br>
+ *     <font title="备注">...</font><br>
+ *   </div>
+ *
+ * 课程名位于**不带 title 的 font** 中，其余字段各自带 title。
+ * 因此剥离所有带 title 的节点与二维码容器后，剩余文本即为课程名。
  *
  * @param {Element} blockEl 课程块元素
  * @returns {string}
  */
 function extractCourseName(blockEl) {
-    // 若模板显式提供了课程名节点，直接采用，避免后续文本清洗误伤
+    // 若模板显式提供了课程名节点，直接采用
     const nameNode = blockEl.querySelector('[title="课程名称"], [title="课程"]');
     if (nameNode) {
         const explicit = (nameNode.textContent || "").replace(/[\u00a0\s]+/g, " ").trim();
@@ -213,20 +226,22 @@ function extractCourseName(blockEl) {
     }
 
     const clone = blockEl.cloneNode(true);
-    // 只剥离承载教师/周次/教室的节点，避免误删课程名本身所在的节点
-    clone.querySelectorAll("[title]").forEach(n => {
-        const title = (n.getAttribute("title") || "").trim();
-        if (/^(教师|老师|周次|周次\(节次\)|周次（节次）|教室|地点|上课地点|学分|课程性质)$/.test(title)) {
-            n.remove();
-        }
-    });
+
+    // 二维码浮层（纯 UIImage，无文本）与隐藏占位
+    clone.querySelectorAll(".item-box, img").forEach(n => n.remove());
+
+    // 所有带 title 的节点都是元信息字段（周次/教室/教师/教学楼/通知单编号/班级/备注）
+    clone.querySelectorAll("[title]").forEach(n => n.remove());
+
+    // 部分模板用 name="wkxx" 标记空白占位
+    clone.querySelectorAll('[name="wkxx"]').forEach(n => n.remove());
 
     let name = (clone.textContent || "")
         .replace(/[\u00a0\s]+/g, " ")
         .replace(/[●★○※◆■□▶►]/g, "")
         .trim();
 
-    // 截断强智拼接的教务元信息：从「【」或「通知单编号」处开始都不属于课程名
+    // 兜底：若元信息被渲染成纯文本（无 title），从「【」或「通知单编号」处截断
     name = name
         .replace(/【[^】]*】.*$/, "")
         .replace(/[（(]?通知单编号.*$/, "")
@@ -235,7 +250,7 @@ function extractCourseName(blockEl) {
         .trim();
 
     // 部分模板会把周次/节次写在同一段文本里，截断掉
-    name = name.replace(/\d+\s*[-~]\s*\d+\s*周.*$/, "").trim();
+    name = name.replace(/\d+\s*[-~]\s*\d+\s*[（(]?周.*$/, "").trim();
     return name;
 }
 
@@ -377,7 +392,24 @@ function parseTimetable(doc) {
 
             const day = columnDays ? columnDays[i] : i + 1;
 
-            const blocks = Array.from(cell.querySelectorAll("div.kbcontent, div.kbcontent1, .kbcontent"));
+            // 每个格子里 .kbcontent（可见完整块）与 .kbcontent1（display:none 缩略副本）并存。
+            // 只取可见块，否则同一门课会被解析两次。
+            // 判定依据是实际显示状态而非类名：真实页面中 kbcontent1 恒为 display:none。
+            const allBlocks = Array.from(cell.querySelectorAll("div.kbcontent, div.kbcontent1"));
+            const visibleBlocks = allBlocks.filter(el => {
+                const inline = (el.style && el.style.display || "").toLowerCase();
+                if (inline === "none") return false;
+                if (el.hidden) return false;
+                return true;
+            });
+            // 若某模板把内容放在无上述类名的 div 中，退化为取单元格内第一个含文本的 div
+            const blocks = visibleBlocks.length > 0
+                ? visibleBlocks
+                : Array.from(cell.querySelectorAll("div")).filter(el => {
+                    if ((el.style && el.style.display || "").toLowerCase() === "none") return false;
+                    return (el.textContent || "").trim().length > 2;
+                }).slice(0, 1);
+
             blocks.forEach(blockEl => {
                 const rawHtml = (blockEl.innerHTML || "").trim();
                 if (!rawHtml || rawHtml === "&nbsp;") return;
