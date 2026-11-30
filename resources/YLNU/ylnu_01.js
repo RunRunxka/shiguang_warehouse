@@ -40,8 +40,9 @@ function parseSections(weekStr) {
  *
  * 课表页结构：表头「周/节次 + 星期一~星期日」，
  * 数据行首格为「第一大节」~「第五大节」，其后 7 个 td 依次为周一至周日。
- * 每个 td 内有多个 div.kbcontent，其中只有一个带 [title="教师"]，即完整课程块，
- * 其余为缩略副本或空块。课程名位于不带 title 的 <font>，其余字段各带 title。
+ * 每个 td 内有多个 div.kbcontent，只有一个带 [title="教师"]，即完整课程块，
+ * 其余为缩略副本或空块。完整块内若有多位老师接力上课，以长横线分隔多段，
+ * 每段各带教师与周次。课程名位于不带 title 的 <font>，其余字段各带 title。
  *
  * @param {Document} doc 课表页文档
  * @returns {Array<Object>}
@@ -63,25 +64,33 @@ function parseTimetable(doc) {
             const cell = cells[di];
             if (!cell) continue;
 
-            // 只取带教师节点的完整块，天然排除缩略副本与空块
+            // 带教师节点的块即完整块，天然排除缩略副本与空块
             const block = [...cell.querySelectorAll("div.kbcontent")]
                 .find(b => b.querySelector('[title="教师"]'));
             if (!block) continue;
 
-            const weekText = block.querySelector('[title="周次(节次)"]')?.textContent.trim() || "";
-            // 节次取单元格内 [NN-NN节]，缺失时按大节推算（每大节含 2 小节）
-            const section = parseSections(weekText) || [2 * bigIndex - 1, 2 * bigIndex];
-            const name = [...block.children].find(c => c.tagName === "FONT" && !c.title)?.textContent.trim();
+            // 多位老师接力上课时，块内以长横线分隔多段，每段各带教师与周次
+            for (const part of block.innerHTML.split(/-{5,}/)) {
+                const seg = doc.createElement("div");
+                seg.innerHTML = part;
+                if (!seg.querySelector('[title="教师"]')) continue;
 
-            raw.push({
-                name,
-                teacher: block.querySelector('[title="教师"]').textContent.trim(),
-                position: block.querySelector('[title="教室"]')?.textContent.trim() || "",
-                day: di + 1,
-                startSection: section[0],
-                endSection: section[1],
-                weeks: parseWeeks(weekText)
-            });
+                const weekText = seg.querySelector('[title="周次(节次)"]')?.textContent.trim() || "";
+                // 节次取段内 [NN-NN节]，缺失时按大节推算（每大节含 2 小节）
+                const section = parseSections(weekText) || [2 * bigIndex - 1, 2 * bigIndex];
+                const name = [...seg.children].find(c => c.tagName === "FONT" && !c.title)?.textContent.trim();
+                if (!name) continue;
+
+                raw.push({
+                    name,
+                    teacher: seg.querySelector('[title="教师"]').textContent.trim(),
+                    position: seg.querySelector('[title="教室"]')?.textContent.trim() || "",
+                    day: di + 1,
+                    startSection: section[0],
+                    endSection: section[1],
+                    weeks: parseWeeks(weekText)
+                });
+            }
         }
     }
 
