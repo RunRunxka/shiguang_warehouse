@@ -1432,3 +1432,8 @@ schools:
     name: "西华师范大学"
     initial: "X"
     resource_folder: "CWNU"
+
+  - id: "YZNU"
+    name: "长江师范学院"
+    initial: "C"
+    resource_folder: "YZNU"
