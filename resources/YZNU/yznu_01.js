@@ -31,14 +31,13 @@
             if (!found) throw new ImportError(invalid);
         }
         // 只读周次后明确列出的小节。逗号分隔的节次之间可能有空课。
-        const sortedWeeks = [...weeks].sort((a, b) => a - b);
         return match[3].split(/[,，、]/).map(range => {
             const section = /^0?([1-8])(?:-0?([1-8]))?$/.exec(range.trim());
             if (!section) throw new ImportError(invalidTime);
             const startSection = Number(section[1]);
             const endSection = Number(section[2] || section[1]);
             if (endSection < startSection) throw new ImportError(invalidTime);
-            return { startSection, endSection, weeks: sortedWeeks };
+            return { startSection, endSection, weeks: [...weeks] };
         });
     }
 
@@ -65,9 +64,51 @@
         });
     }
 
+    function mergeCourses(courses) {
+        const groups = new Map();
+        for (const { weeks, startSection, endSection, ...info } of courses) {
+            const key = JSON.stringify(info);
+            if (!groups.has(key)) groups.set(key, { info, byWeek: new Map() });
+            const { byWeek } = groups.get(key);
+            for (const week of weeks) {
+                if (!byWeek.has(week)) byWeek.set(week, []);
+                byWeek.get(week).push({ startSection, endSection });
+            }
+        }
+
+        const result = [];
+        for (const { info, byWeek } of groups.values()) {
+            const periods = new Map();
+            for (const week of [...byWeek.keys()].sort((a, b) => a - b)) {
+                // 只合并本周相交的小节，保留彼此相邻的独立排课。
+                const merged = [];
+                for (const range of byWeek.get(week).sort((a, b) => a.startSection - b.startSection)) {
+                    const last = merged[merged.length - 1];
+                    if (last && range.startSection <= last.endSection) {
+                        last.endSection = Math.max(last.endSection, range.endSection);
+                    } else merged.push(range);
+                }
+                for (const range of merged) {
+                    const key = range.startSection + "-" + range.endSection;
+                    if (!periods.has(key)) periods.set(key, { ...info, ...range, weeks: [] });
+                    periods.get(key).weeks.push(week);
+                }
+            }
+            result.push(...periods.values());
+        }
+        return result;
+    }
+
     function readPage() {
         const frames = Array.from(document.querySelectorAll("iframe,frame")).filter(f => f.getClientRects().length);
-        const docs = [document, ...frames.map(f => f.contentDocument)];
+        const docs = [
+            document,
+            ...frames.map(f => {
+                if (f instanceof HTMLIFrameElement || f instanceof HTMLFrameElement)
+                    return f.contentDocument;
+                return null;
+            })
+        ];
         const pages = docs.filter(d => d && d.location.origin === "https://jwxt.yznu.edu.cn" &&
             d.location.pathname === "/jsxsd/xskb/xskb_list.do" && d.readyState === "complete");
         if (pages.length !== 1) throw new ImportError("请打开「我的课表」，等待学期理论课表加载完成再导入。");
@@ -80,7 +121,7 @@
         const header = table?.rows[0]?.cells;
         if (header?.length !== 8 || [..."一二三四五六日"].some((s, i) =>
             header[i + 1].textContent.trim() !== "星期" + s)) throw new ImportError(invalid);
-        const courses = new Map();
+        const courses = [];
         for (const row of Array.from(table.rows).slice(1)) {
             if (row.cells.length === 2 && !row.querySelector(".kbcontent")) continue;
             if (row.cells.length !== 8) throw new ImportError(invalid);
@@ -89,22 +130,21 @@
                 if (!blocks.length) throw new ImportError(invalid);
                 for (const block of blocks) {
                     if (!block.textContent.trim()) continue;
-                    for (const course of parseBlock(block, day, week.options.length - 1)) {
-                        courses.set(JSON.stringify(course), course);
-                    }
+                    courses.push(...parseBlock(block, day, week.options.length - 1));
                 }
             }
         }
-        if (!courses.size) throw new ImportError("当前学期没有课程，未导入。");
-        return { term, courses: [...courses.values()] };
+        if (!courses.length) throw new ImportError("当前学期没有课程，未导入。");
+        return { term, courses: mergeCourses(courses) };
     }
 
     let failure;
     try {
         const { term, courses } = readPage();
-        const choice = await bridge.showSingleSelection("确认导入 " + term,
-            JSON.stringify(["导入 " + courses.length + " 条排课并替换为 8 节作息", "取消导入"]), -1);
-        if (choice !== 0 && choice !== "0") return;
+        const choice = await bridge.showSingleSelection("确认导入 " + term +
+            "\n将替换目标课表的作息（每日 8 节）和全部课程，请自行核对开学日期。",
+            JSON.stringify(["导入 " + courses.length + " 条排课", "取消导入"]), -1);
+        if (choice !== 0) return;
         if (JSON.stringify(readPage()) !== JSON.stringify({ term, courses })) throw new ImportError("课表已变化，请重新导入。");
         if (typeof bridge.saveImportedCourses !== "function" || typeof bridge.savePresetTimeSlots !== "function" ||
             typeof window.shiguangBridge?.notifyTaskCompletion !== "function")
