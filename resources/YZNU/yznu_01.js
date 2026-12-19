@@ -100,7 +100,7 @@
     }
 
     const endpoint = "https://jwxt.yznu.edu.cn/jsxsd/xskb/xskb_list.do";
-    const loginError = "无法获取本人课表，请确认已登录并重新打开「我的课表」。";
+    const loginError = "无法获取本人课表，请确认已登录并重新打开「学期理论课表」。";
 
     function timetablePage() {
         const frames = Array.from(document.querySelectorAll("iframe,frame")).filter(f => f.getClientRects().length);
@@ -119,15 +119,24 @@
     }
 
     /** @param {Document} doc */
-    function filters(doc) {
+    function filters(doc, stage) {
         /** @type {HTMLSelectElement} */
         const term = doc.querySelector('select[name="xnxq01id"]');
         /** @type {HTMLSelectElement} */
         const week = doc.querySelector('select[name="zc"]');
         if (!term || !week || doc.querySelector('input[type="password"]')) throw new ImportError(loginError);
-        const all = Array.from(week.options).filter(o => !o.disabled && o.textContent.trim().startsWith("全部"));
-        if (all.length !== 1 || week.options.length < 2) throw new ImportError("无法确认全部周次，未导入。");
-        return { term, week, all: all[0] };
+        const options = Array.from(week.options);
+        if (options.length < 2) throw new ImportError(stage + "：周次选项不足，未导入。");
+        // 按下拉框展示的文字识别，不从选项位置或提交值推断全部周次。
+        const labels = ["(全部)", "（全部）", "全部", "全部周", "全部周次"];
+        const matches = options.filter(o => labels.includes(o.label.replace(/\s/g, "")));
+        if (!matches.length) throw new ImportError(stage + "：未识别到「全部」周次选项，未导入。");
+        const all = matches[0];
+        if (matches.length !== 1 || options.some(o => o !== all && o.value === all.value))
+            throw new ImportError(stage + "：「全部」周次选项或其值重复，未导入。");
+        if (all.closest("[disabled], [hidden]"))
+            throw new ImportError(stage + "：「全部」周次选项被禁用或隐藏，未导入。");
+        return { term, week, all };
     }
 
     function formParams(form) {
@@ -139,14 +148,14 @@
         return params;
     }
 
-    // 仅复用本人课表页的查询表单，不假设学期编码、全部周次的值或其他隐藏参数。
+    // 仅复用「学期理论课表」的查询表单，不假设学期编码、全部周次的值或其他隐藏参数。
     async function querySemester() {
         const doc = timetablePage();
-        const { term, week, all } = filters(doc);
+        const { term, week, all } = filters(doc, "查询前");
         const form = term.form;
         if (!form || week.form !== form || form.method !== "post" ||
             form.enctype !== "application/x-www-form-urlencoded" || form.action !== endpoint)
-            throw new ImportError("无法确认本人课表的查询表单，未导入。");
+            throw new ImportError("无法确认「学期理论课表」的查询表单，未导入。");
         const terms = Array.from(term.options).filter(o => !o.disabled && o.value.trim() && o.textContent.trim())
             .map(o => ({ value: o.value, label: o.textContent.trim() }));
         if (!terms.length || new Set(terms.map(t => t.value)).size !== terms.length)
@@ -175,10 +184,12 @@
         if (!response.ok || response.url !== endpoint) throw new ImportError(loginError);
         const result = new DOMParser().parseFromString(await response.text(), "text/html");
         checkContext();
-        const returned = filters(result);
-        if (returned.term.value !== selected.value || returned.week.selectedOptions[0] !== returned.all ||
+        const returned = filters(result, "查询结果");
+        if (returned.term.value !== selected.value)
+            throw new ImportError("返回的学期与查询不符，未导入。");
+        if (returned.week.selectedOptions.length !== 1 || returned.week.selectedOptions[0] !== returned.all ||
             returned.all.value !== allValue)
-            throw new ImportError("返回的学期或周次与查询不符，未导入。");
+            throw new ImportError("查询结果未选中相同的「全部」周次，未导入。");
         return { term: selected.label, courses: parseCourses(result, returned.week.options.length - 1), checkContext };
     }
 
