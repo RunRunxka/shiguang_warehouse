@@ -128,7 +128,7 @@
         const options = Array.from(week.options);
         if (options.length < 2) throw new ImportError(stage + "：周次选项不足，未导入。");
         // 按下拉框展示的文字识别，不从选项位置或提交值推断全部周次。
-        const labels = ["(全部)", "（全部）", "全部", "全部周", "全部周次"];
+        const labels = ["(全部)"];
         const matches = options.filter(o => labels.includes(o.label.replace(/\s/g, "")));
         if (!matches.length) throw new ImportError(stage + "：未识别到「全部」周次选项，未导入。");
         const all = matches[0];
@@ -222,7 +222,7 @@
         if (!query) return;
         const { term, courses, checkContext } = query;
         const choice = await bridge.showSingleSelection("确认导入 " + term +
-            "\n将替换目标课表的作息（每日 8 节）和全部课程，请自行核对开学日期。",
+            "\n将替换目标课表的作息和全部课程，请自行核对开学日期。",
             JSON.stringify(["导入 " + courses.length + " 条排课", "取消导入"]), -1);
         if (choice !== 0) return;
         checkContext();
