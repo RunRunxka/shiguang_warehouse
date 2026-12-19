@@ -57,6 +57,8 @@
     function isNameNode(node) {
         if (node.nodeType === 3) return true;
         if (node.nodeType !== 1 || node.nodeName !== "SPAN" || node.attributes.length) return false;
+        // 带字段标注的节点不能被包在 SPAN 里：字段读不到，内容会被当成课程名。
+        if (node.querySelector('font[title="老师"], font[title="周次(节次)"], font[title="教室"]')) return false;
         return Array.from(node.querySelectorAll("*")).every(element => element.nodeName === "FONT");
     }
 
