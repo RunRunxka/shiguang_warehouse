@@ -3,7 +3,6 @@
     const bridge = window.shiguangBridgePromise;
     class ImportError extends Error {}
     const invalid = "课表格式异常，未导入。请确认使用学期理论课表的详细视图。";
-    const invalidTime = "无法确认周次或小节，未导入。请检查每条课是否明确标注第 1–8 小节，不支持大节或其他节次。";
     const slots = [
         { number: 1, startTime: "08:20", endTime: "09:05" },
         { number: 2, startTime: "09:15", endTime: "10:00" },
@@ -12,8 +11,11 @@
         { number: 5, startTime: "14:20", endTime: "15:05" },
         { number: 6, startTime: "15:15", endTime: "16:00" },
         { number: 7, startTime: "16:10", endTime: "16:55" },
-        { number: 8, startTime: "17:15", endTime: "18:00" }
+        { number: 8, startTime: "17:15", endTime: "18:00" },
+        { number: 9, startTime: "19:00", endTime: "19:45" },
+        { number: 10, startTime: "19:55", endTime: "20:40" }
     ];
+    const invalidTime = `无法确认周次或小节，未导入。请检查每条课是否明确标注第 1–${slots.length} 小节，不支持大节或其他节次。`;
 
     function parseTime(text, maxWeek) {
         const match = /^(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)\(([单双]?)周\)\[([^\]]+)节\]$/.exec(text);
@@ -32,11 +34,12 @@
         }
         // 只读周次后明确列出的小节。逗号分隔的节次之间可能有空课。
         return match[3].split(/[,，、]/).map(range => {
-            const section = /^0?([1-8])(?:-0?([1-8]))?$/.exec(range.trim());
+            const section = /^(\d{1,2})(?:-(\d{1,2}))?$/.exec(range.trim());
             if (!section) throw new ImportError(invalidTime);
             const startSection = Number(section[1]);
             const endSection = Number(section[2] || section[1]);
-            if (endSection < startSection) throw new ImportError(invalidTime);
+            if (startSection < 1 || endSection < startSection || endSection > slots.length)
+                throw new ImportError(invalidTime);
             return { startSection, endSection, weeks: [...weeks] };
         });
     }
@@ -231,7 +234,7 @@
             throw new ImportError("当前环境不支持保存课程和作息，未导入。");
         failure = "作息保存未确认，未提交课程。请检查目标课表。";
         if (await bridge.savePresetTimeSlots(JSON.stringify(slots)) !== true) throw new ImportError(failure);
-        failure = "8 节作息已提交，课程保存未确认。请先检查目标课表，避免重复导入。";
+        failure = `${slots.length} 节作息已提交，课程保存未确认。请先检查目标课表，避免重复导入。`;
         if (await bridge.saveImportedCourses(JSON.stringify(courses)) !== true) throw new ImportError(failure);
         failure = "作息和课程已提交，完成通知失败。请先检查导入结果。";
         await window.shiguangBridge.notifyTaskCompletion();
