@@ -3,6 +3,8 @@
     const bridge = window.shiguangBridgePromise;
     class ImportError extends Error {}
     const invalid = "课表格式异常，未导入。请确认使用学期理论课表的详细视图。";
+    // 单条课程块（课程名区，或老师、周次(节次)、教室三项）结构不符时使用，与整表结构异常区分开。
+    const invalidBlock = "某条课程的信息结构与预期不符，整表未导入。请将该学期的课表页面反馈给维护者。";
     const slots = [
         { number: 1, startTime: "08:20", endTime: "09:05" },
         { number: 2, startTime: "09:15", endTime: "10:00" },
@@ -44,8 +46,29 @@
         });
     }
 
-    // 同一格可有多门课。按分隔线切开，避免跨课拼接教师、地点或周次。
+    // 课程块解析
+
+    /**
+     * 判断课程名区的节点是否为页面实际出现过的写法：文本节点，
+     * 或不带任何属性、只含文本和 FONT 的 SPAN 标记（如 <span><font>P</font></span>）。
+     * @param {Node} node 课程块里的一个直接子节点
+     * @returns {boolean}
+     */
+    function isNameNode(node) {
+        if (node.nodeType === 3) return true;
+        if (node.nodeType !== 1 || node.nodeName !== "SPAN" || node.attributes.length) return false;
+        return Array.from(node.querySelectorAll("*")).every(element => element.nodeName === "FONT");
+    }
+
+    /**
+     * 解析一个课程块（一格里的 .kbcontent），返回块内每门课的排课事件
+     * @param {Element} block 课程块
+     * @param {number} day 星期几（1–7）
+     * @param {number} maxWeek 返回页的最大周次
+     * @returns {Array<Object>} 每门课按周次展开的排课事件
+     */
     function parseBlock(block, day, maxWeek) {
+        // 同一格可有多门课。按分隔线切开，避免跨课拼接教师、地点或周次。
         const parts = [[]];
         for (const node of block.childNodes) {
             const value = node.textContent.trim();
@@ -55,13 +78,23 @@
             else parts[parts.length - 1].push(node);
         }
         return parts.flatMap(nodes => {
-            if (!nodes.some(n => n.title === "周次(节次)")) throw new ImportError(invalidTime);
-            const fields = nodes.splice(-3);
-            if (!nodes.length || nodes.some(n => n.nodeType !== 3) ||
-                !["老师", "周次(节次)", "教室"].every((title, i) =>
-                    fields[i]?.nodeName === "FONT" && fields[i].title === title)) throw new ImportError(invalid);
-            const name = nodes.map(n => n.textContent.trim()).join(" ");
-            const [teacher, time, position] = fields.map(n => n.textContent.trim());
+            // 把这一门课的节点放进临时容器，按页面自带的标注读取老师、周次(节次)、教室。
+            const course = document.createElement("div");
+            course.append(...nodes);
+            const teacherNode = course.querySelector(':scope > font[title="老师"]');
+            const timeNode = course.querySelector(':scope > font[title="周次(节次)"]');
+            const positionNode = course.querySelector(':scope > font[title="教室"]');
+            if (!timeNode) throw new ImportError(invalidTime);
+            // 三项里任何一项缺失，整表不导入。
+            if (!teacherNode || !positionNode) throw new ImportError(invalidBlock);
+            // 课程名区只允许文本节点和不带属性的 SPAN 标记，其余元素整表拒绝。
+            const nameNodes = Array.from(course.childNodes)
+                .filter(node => node !== teacherNode && node !== timeNode && node !== positionNode);
+            if (!nameNodes.every(isNameNode)) throw new ImportError(invalidBlock);
+            // 课程名按页面显示的文字拼接。
+            const name = nameNodes.map(node => node.textContent.trim()).filter(Boolean).join(" ");
+            if (!name) throw new ImportError(invalidBlock);
+            const [teacher, time, position] = [teacherNode, timeNode, positionNode].map(node => node.textContent.trim());
             return time.split(/[;；\n]/).flatMap(event =>
                 parseTime(event.trim(), maxWeek).map(period => ({ name, teacher, position, day, ...period })));
         });
