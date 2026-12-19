@@ -181,6 +181,7 @@
         const response = await fetch(endpoint, {
             method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", body
         }).catch(() => { throw new ImportError("课表请求失败，请检查网络和登录状态。"); });
+        if (response.status === 504) throw new ImportError("教务网关超时，未导入，请稍后重试。");
         if (!response.ok || response.url !== endpoint) throw new ImportError(loginError);
         const result = new DOMParser().parseFromString(await response.text(), "text/html");
         checkContext();
