@@ -1,5 +1,5 @@
 // 长江师范学院 · 强智学期理论课表 · RunRunxka
-(async function () {
+async function runImportFlow() {
     const bridge = window.shiguangBridgePromise;
     class ImportError extends Error {}
     const invalid = "课表数据缺失或无效，未导入。";
@@ -18,63 +18,59 @@
     const invalidTime = `无法确认周次或小节，未导入。请检查每条课是否明确标注第 1–${slots.length} 小节，不支持大节或其他节次。`;
 
     function parseTime(text, maxWeek) {
-        const match = /^(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)\(([单双]?)周\)\[([^\]]+)节\]$/.exec(text);
+        const match = /^([\d,-]+)\(([单双]?)周\)\[([\d,-]+)节\]$/.exec(text);
         if (!match) throw new ImportError(invalidTime);
-        const weeks = new Set();
-        for (const part of match[1].split(",")) {
+        function range(part, limit) {
+            if (!/^\d{1,2}(?:-\d{1,2})?$/.test(part)) throw new ImportError(invalidTime);
             const [first, last = first] = part.split("-").map(Number);
-            if (!first || first > last || last > maxWeek) throw new ImportError(invalid);
-            let found = false;
-            for (let w = first; w <= last; w++) {
-                if (match[2] && w % 2 !== (match[2] === "单" ? 1 : 0)) continue;
-                weeks.add(w);
-                found = true;
-            }
-            if (!found) throw new ImportError(invalid);
+            if (!first || first > last || last > limit) throw new ImportError(invalidTime);
+            return [first, last];
+        }
+        const weeks = new Set();
+        const parity = match[2];
+        for (const part of match[1].split(",")) {
+            const [first, last] = range(part, maxWeek);
+            const skipFirst = parity && first % 2 !== (parity === "单" ? 1 : 0);
+            const start = skipFirst ? first + 1 : first;
+            if (start > last) throw new ImportError(invalid);
+            for (let w = start; w <= last; w += parity ? 2 : 1) weeks.add(w);
         }
         // 只读周次后明确列出的小节。逗号分隔的节次之间可能有空课。
-        return match[3].split(/[,，、]/).map(range => {
-            const section = /^(\d{1,2})(?:-(\d{1,2}))?$/.exec(range.trim());
-            if (!section) throw new ImportError(invalidTime);
-            const startSection = Number(section[1]);
-            const endSection = Number(section[2] || section[1]);
-            if (startSection < 1 || endSection < startSection || endSection > slots.length)
-                throw new ImportError(invalidTime);
+        return match[3].split(",").map(part => {
+            const [startSection, endSection] = range(part, slots.length);
             return { startSection, endSection, weeks: [...weeks] };
         });
     }
 
     function parseBlock(block, day, maxWeek) {
         // 同一格可有多门课。按分隔线切开，避免跨课拼接教师、地点或周次。
-        const parts = [[]];
+        const parts = [];
+        const nameParts = [], fields = new Map();
+        function finishCourse() {
+            const name = nameParts.join(" ");
+            if (!name || fields.size !== 3) throw new ImportError(invalid);
+            const teacher = fields.get("老师"), position = fields.get("教室");
+            for (const period of parseTime(fields.get("周次(节次)"), maxWeek))
+                parts.push({ name, teacher, position, day, ...period });
+            nameParts.length = 0;
+            fields.clear();
+        }
         for (const node of block.childNodes) {
             const value = node.textContent.trim();
             if (node.nodeName === "BR" || node.nodeType === 8) continue;
-            if (node.nodeType === 3 && /^-{3,}$/.test(value)) parts.push([]);
-            else if (node.nodeType === 3 && !value) continue;
-            else parts[parts.length - 1].push(node);
+            if (node.nodeType === 3 && /^-{21}$/.test(value)) finishCourse();
+            else if (node.nodeName === "FONT") {
+                if (!["老师", "周次(节次)", "教室"].includes(node.title) || fields.has(node.title))
+                    throw new ImportError(invalid);
+                fields.set(node.title, value);
+            } else if (node.nodeType === 3 || (node instanceof HTMLSpanElement &&
+                !node.attributes.length && !node.querySelector("[title], :not(font)"))) {
+                // 保留分段课名和 O、P 调课标记。
+                if (value) nameParts.push(value);
+            } else throw new ImportError(invalid);
         }
-        return parts.flatMap(nodes => {
-            const course = block.ownerDocument.createElement("div");
-            course.append(...nodes);
-            const [teacher, time, position] = ["老师", "周次(节次)", "教室"].map(title => {
-                const fields = course.querySelectorAll(`:scope > font[title="${title}"]`);
-                if (fields.length !== 1) throw new ImportError(invalid);
-                const field = fields[0];
-                field.remove();
-                return field.textContent.trim();
-            });
-            // 课名可分成多段文本，调课标记也可能包在 <span><font> 中。
-            for (const node of course.childNodes) {
-                if (node.nodeType === 3) continue;
-                if (!(node instanceof HTMLSpanElement) || node.attributes.length ||
-                    node.querySelector("[title], :not(font)")) throw new ImportError(invalid);
-            }
-            const name = Array.from(course.childNodes, node => node.textContent.trim()).filter(Boolean).join(" ");
-            if (!name) throw new ImportError(invalid);
-            return time.split(/[;；\n]/).flatMap(event =>
-                parseTime(event.trim(), maxWeek).map(period => ({ name, teacher, position, day, ...period })));
-        });
+        finishCourse();
+        return parts;
     }
 
     function mergeCourses(courses) {
@@ -160,11 +156,18 @@
     async function querySemester() {
         if (location.origin !== origin) throw new ImportError(loginError);
         // 本校教学周历只列当前学期，完整学期列表来自本人课表。
+        window.shiguangBridge?.showToast?.("正在获取学期列表…");
         const initial = await request(timetable);
         /** @returns {HTMLSelectElement | null} */
         const field = (doc, name) => doc.querySelector(`[name="${name}"]`);
         const select = field(initial, "xnxq01id");
-        const terms = Array.from(select?.options || [], option => option.value).filter(Boolean);
+        if (!select?.options) throw new ImportError(loginError);
+        const terms = [];
+        for (let i = 0; i < select.options.length && terms.length < 13; i++) {
+            const option = select.options[i];
+            if (option.disabled || !/^\d{4}-\d{4}-[12]$/.test(option.value) || terms.includes(option.value)) continue;
+            terms.push(option.value);
+        }
         if (!terms.length) throw new ImportError(loginError);
         const index = await bridge.showSingleSelection("选择导入学期（全部周次）",
             JSON.stringify(terms), terms.indexOf(select.value));
@@ -175,6 +178,7 @@
         if (term !== select.value || !allWeeks(initial)) {
             const kbjcmsid = field(initial, "kbjcmsid")?.value;
             if (!kbjcmsid) throw new ImportError("未获取到课表节次模式，未导入。");
+            window.shiguangBridge?.showToast?.("正在查询课表…");
             result = await request(timetable, { xnxq01id: term, zc: "", sfFD: "1", kbjcmsid });
             if (field(result, "xnxq01id")?.value !== term || !allWeeks(result))
                 throw new ImportError("未取得所选学期的全部周次，请检查登录状态后重试。");
@@ -183,6 +187,7 @@
         if (!table) throw new ImportError(invalid);
         const lessons = Array.from(table.querySelectorAll(".kbcontent")).filter(block => block.textContent.trim());
         if (!lessons.length) throw new ImportError("所选学期没有课程，未导入。");
+        window.shiguangBridge?.showToast?.("正在获取教学周历…");
         const config = await semesterConfig(term);
         const courses = lessons.flatMap(block => {
             const day = block.closest("td")?.cellIndex;
@@ -226,4 +231,6 @@
     } catch (error) {
         await bridge.showAlert("未完成导入", error instanceof ImportError ? error.message : "读取课表失败，请检查页面及导入环境。", "确定");
     }
-})();
+}
+
+runImportFlow();
